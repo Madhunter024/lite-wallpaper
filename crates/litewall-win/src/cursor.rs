@@ -336,11 +336,18 @@ fn extract_pack_files_streaming_to(
         out.clear();
     }
 
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut copy_buf = vec![0u8; 64 * 1024];
     for entry in &entries {
         let ext = if entry.is_ani { "ani" } else { "cur" };
         let dst = base.join(format!("role_{}.{ext}", entry.role_id));
-        let tmp = base.join(format!("role_{}.{ext}.tmp", entry.role_id));
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = base.join(format!(
+            "role_{}.{ext}.{}.{}.tmp",
+            entry.role_id,
+            std::process::id(),
+            seq
+        ));
         reader
             .seek(SeekFrom::Start(entry.offset as u64))
             .map_err(|e| Error::new(format!("seek cursor pak: {e}")))?;
@@ -361,11 +368,21 @@ fn extract_pack_files_streaming_to(
             .flush()
             .map_err(|e| Error::new(format!("flush cursor cache file: {e}")))?;
         drop(dst_file);
-        if dst.exists() {
-            let _ = std::fs::remove_file(&dst);
+        if let Err(e) = std::fs::rename(&tmp, &dst) {
+            if std::fs::metadata(&dst).is_ok_and(|m| m.len() == entry.length as u64) {
+                let _ = std::fs::remove_file(&tmp);
+            } else {
+                if dst.exists() {
+                    let _ = std::fs::remove_file(&dst);
+                }
+                if let Err(e2) = std::fs::rename(&tmp, &dst) {
+                    let _ = std::fs::remove_file(&tmp);
+                    if !std::fs::metadata(&dst).is_ok_and(|m| m.len() == entry.length as u64) {
+                        return Err(Error::new(format!("finalize cursor cache: {e2} (first: {e})")));
+                    }
+                }
+            }
         }
-        std::fs::rename(&tmp, &dst)
-            .map_err(|e| Error::new(format!("finalize cursor cache: {e}")))?;
         out.push((entry.role_id, dst));
     }
     let _ = std::fs::write(&stamp_path, &expected_stamp);
