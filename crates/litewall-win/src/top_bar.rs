@@ -2254,11 +2254,14 @@ impl TopBarController {
     }
 
     fn desired_island_state(&self) -> IslandState {
-        if self.hidden_for_fs {
+        if self.hidden_for_fs && self.settings.mode == "full" {
             return IslandState::Hidden;
         }
         if self.expanded || self.pinned || self.dragging.is_some() {
             return IslandState::Expanded;
+        }
+        if self.hidden_for_fs && !self.pointer_inside {
+            return IslandState::Hidden;
         }
         if self.osd.is_some() {
             return IslandState::Osd;
@@ -2432,16 +2435,17 @@ impl TopBarController {
     }
 
     fn should_poll_media(&self) -> bool {
-        !self.hidden_for_fs
-            && (self.settings.mode != "auto-reveal"
-                || self.pointer_inside
-                || self.expanded
-                || self.pinned
-                || self.toast.is_some())
+        (!self.hidden_for_fs && self.settings.mode != "auto-reveal")
+            || self.pointer_inside
+            || self.expanded
+            || self.pinned
+            || self.toast.is_some()
     }
 
     fn wave_interval(&self) -> Option<Duration> {
-        if self.hidden_for_fs || self.settings.mode == "full" {
+        if (self.hidden_for_fs && !self.pointer_inside && !self.expanded)
+            || self.settings.mode == "full"
+        {
             return None;
         }
         if self.settings.show_media && self.media_info.playing {
@@ -2825,6 +2829,7 @@ impl TopBarController {
             }
         }
 
+        let is_full_mode = self.settings.mode == "full";
         let mut any_bar_fs_changed = false;
         let mut hidden_monitors: Vec<isize> = Vec::new();
         for bar in &mut self.bars {
@@ -2835,7 +2840,7 @@ impl TopBarController {
                 any_bar_fs_changed = true;
                 self.dirty = true;
             }
-            if bar_fs {
+            if bar_fs && is_full_mode {
                 hidden_monitors.push(bar.monitor);
                 if bar.shown && !bar.bar_hwnd.0.is_null() {
                     unsafe {
@@ -2889,7 +2894,8 @@ impl TopBarController {
                 }
             }
         } else if all_fs {
-            if !self.comp_suspended
+            if is_full_mode
+                && !self.comp_suspended
                 && self
                     .fs_hidden_since
                     .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(3))
@@ -3292,7 +3298,7 @@ impl TopBarController {
                         && !mouse_btn_held
                         && self.hover_expand_at.is_none()
                     {
-                        let dwell = if self.settings.mode == "auto-reveal"
+                        let dwell = if (self.settings.mode == "auto-reveal" || self.hidden_for_fs)
                             && (!was_inside || self.last_island_state == IslandState::Hidden)
                         {
                             AUTO_REVEAL_DWELL
@@ -3948,9 +3954,6 @@ impl TopBarController {
             None
         };
         let round_stroke = self.cached_round_stroke.as_ref();
-        let auto_hidden = !is_full
-            && (self.hidden_for_fs
-                || (self.settings.mode == "auto-reveal" && self.spring_alpha.val < 0.08));
         let wants_backdrop = matches!(self.settings.surface.as_str(), "glass" | "adaptive" | "clear");
 
         let mut new_hits: Vec<(isize, Frect, HitZone)> = Vec::new();
@@ -3968,7 +3971,7 @@ impl TopBarController {
 
         for bar in &mut self.bars {
             let scale = bar.dpi as f32 / 96.0;
-            if bar.hidden_for_fs {
+            if bar.hidden_for_fs && is_full {
                 if bar.shown && !bar.bar_hwnd.0.is_null() {
                     unsafe {
                         let _ = ShowWindow(bar.bar_hwnd, SW_HIDE);
@@ -3977,6 +3980,8 @@ impl TopBarController {
                 }
                 continue;
             }
+            let bar_edge = self.settings.mode == "auto-reveal" || (!is_full && bar.hidden_for_fs);
+            let auto_hidden = !is_full && bar_edge && self.spring_alpha.val < 0.08;
             if bar.comp.is_none() && bar.dib.is_none() {
                 let px_w = (bar.canvas_w_dip * scale).round().max(1.0) as i32;
                 let px_h = if is_full {
@@ -4036,7 +4041,7 @@ impl TopBarController {
                     bottom: bottom.max(top + 1).min(px_h),
                 }
             };
-            if !is_full && self.settings.mode == "auto-reveal" {
+            if !is_full && bar_edge {
                 let sx0 = (CANVAS_W_DIP - AUTO_REVEAL_STRIP_W_DIP) * 0.5 - 4.0;
                 let sx1 = sx0 + AUTO_REVEAL_STRIP_W_DIP + 8.0;
                 let strip_l = (sx0 * scale).floor().clamp(0.0, px_w as f32) as i32;
@@ -4118,8 +4123,9 @@ impl TopBarController {
             } else if let Some(ref mut comp) = bar.comp {
                 // Clamp the WS_EX_NOREDIRECTIONBITMAP HWND window region so clicks outside the
                 // notch/island pass through cross-process (HTTRANSPARENT only covers same-thread).
+                let rgn_mode = if bar_edge { "auto-reveal" } else { self.settings.mode.as_str() };
                 let rgn_px = compute_comp_rgn_px(
-                    &self.settings.mode,
+                    rgn_mode,
                     self.last_island_state,
                     is_anim,
                     island_rect,
@@ -4271,6 +4277,7 @@ impl TopBarController {
                         state: self.last_island_state,
                         compact_state: self.last_compact_state,
                         is_notch,
+                        is_edge_mode: bar_edge,
                         has_live_backdrop,
                         light_mode,
                         glow_rgb,
@@ -4382,6 +4389,7 @@ impl TopBarController {
                     state: self.last_island_state,
                     compact_state: self.last_compact_state,
                     is_notch,
+                    is_edge_mode: bar_edge,
                     has_live_backdrop: false,
                     light_mode,
                     glow_rgb,
@@ -4511,7 +4519,7 @@ impl TopBarController {
                 bar.monitor,
                 HitShape {
                     is_full_mode: is_full,
-                    is_auto_reveal: self.settings.mode == "auto-reveal",
+                    is_auto_reveal: bar_edge,
                     is_island: matches!(self.settings.mode.as_str(), "island" | "split" | "orb"),
                     auto_reveal_hidden: auto_hidden,
                     expanded_or_hovered: self.expanded || self.pinned || self.pointer_inside,
@@ -4564,6 +4572,7 @@ struct NotchDrawCtx<'a> {
     state: IslandState,
     compact_state: IslandState,
     is_notch: bool,
+    is_edge_mode: bool,
     has_live_backdrop: bool,
     light_mode: bool,
     glow_rgb: u32,
@@ -6065,7 +6074,7 @@ fn paint_living_notch_rt(
         rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         rt.SetTransform(&base_xform);
-        if ctx.settings.mode == "auto-reveal" {
+        if ctx.is_edge_mode {
             let sx = (CANVAS_W_DIP - AUTO_REVEAL_STRIP_W_DIP) * 0.5;
             brush.SetColor(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.006 });
             rt.FillRectangle(
@@ -7433,6 +7442,7 @@ mod tests {
             state: IslandState::Expanded,
             compact_state: IslandState::Idle,
             is_notch: false,
+            is_edge_mode: false,
             has_live_backdrop: false,
             light_mode: false,
             glow_rgb: 0x6E78FF,
@@ -7683,6 +7693,7 @@ mod tests {
                 state: st,
                 compact_state: IslandState::Idle,
                 is_notch: mode_id == "notch",
+                is_edge_mode: mode_id == "auto-reveal",
                 has_live_backdrop: false,
                 light_mode: light,
                 glow_rgb: if light { 0x4A88FF } else { 0x6E78FF },
@@ -7863,6 +7874,7 @@ mod tests {
                 state: IslandState::Expanded,
                 compact_state: IslandState::Media,
                 is_notch: true,
+                is_edge_mode: false,
                 has_live_backdrop: false,
                 light_mode: false,
                 glow_rgb: 0xA86BFF,
@@ -7990,5 +8002,36 @@ mod tests {
         assert!(ctrl.wave_interval().is_none());
         ctrl.current_mood = MascotMood::Love;
         assert!(ctrl.wave_interval().is_some());
+    }
+
+    #[test]
+    fn fullscreen_tucks_non_full_island_to_edge_mode() {
+        let mut ctrl = TopBarController::new();
+        ctrl.settings.enabled = true;
+        ctrl.settings.hide_in_fullscreen = true;
+        ctrl.settings.mode = "notch".into();
+        ctrl.hidden_for_fs = true;
+        ctrl.pointer_inside = false;
+        ctrl.expanded = false;
+        ctrl.media_info.playing = true;
+        ctrl.media_info.title = "Song".into();
+
+        // While fullscreen and pointer outside, island stays tucked at top edge (Hidden).
+        assert_eq!(ctrl.desired_island_state(), IslandState::Hidden);
+        assert!(!ctrl.should_poll_media());
+        assert_eq!(ctrl.wave_interval(), None);
+
+        // Hovering the top-edge strip reveals it just like Edge (`auto-reveal`) mode.
+        ctrl.pointer_inside = true;
+        assert_eq!(ctrl.desired_island_state(), IslandState::Media);
+        assert!(ctrl.should_poll_media());
+
+        // Expanding works too.
+        ctrl.expanded = true;
+        assert_eq!(ctrl.desired_island_state(), IslandState::Expanded);
+
+        // Full Menu Bar mode stays strictly hidden during fullscreen.
+        ctrl.settings.mode = "full".into();
+        assert_eq!(ctrl.desired_island_state(), IslandState::Hidden);
     }
 }
